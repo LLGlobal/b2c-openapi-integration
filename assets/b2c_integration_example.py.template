@@ -1,0 +1,63 @@
+"""
+连连跨境 B2C OpenAPI 集成示例（模板）
+
+演示如何用 B2cApiClient 调用一个接口。生成时：
+  1. 用 search_docs.py 查到目标接口的真实 URI、入参、返回字段；
+  2. 用 dataclass/dict 按检索结果封装请求与响应；
+  3. 写操作带幂等键（externalTransId / request_id，UUID）。
+
+凭证从环境变量读取（见 B2cApiClient.from_env）：
+  LLP_BASE_URL / LLP_DEVELOPER_ID / LLP_TOKEN / LLP_PRIVATE_KEY / LLP_PUBLIC_KEY
+
+@env  lang=python, http=urllib, json=stdlib
+@auth mode=user            # user | erp | platform
+@apis (在此登记已接入接口，便于增量集成)
+"""
+import json
+import uuid
+
+from b2c_api_client import B2cApiClient
+
+# 认证模式必须与 @auth 一致：user / erp / platform
+AUTH_MODE = "user"
+
+
+class B2cApiIntegration:
+    def __init__(self, client=None):
+        self.client = client or B2cApiClient.from_env(AUTH_MODE)
+
+    # ===== 示例：查询用户收款账户余额（POST /api/account/balance/query）=====
+    # 真实 URI / 入参 / 返回以 `python3 scripts/search_docs.py detail "用户收款账户余额查询"` 为准。
+    def query_balance(self, currency):
+        if not currency:
+            raise ValueError("currency 不能为空")
+        url = "/api/account/balance/query"
+        body = json.dumps({"currency": currency}, ensure_ascii=False)
+        print("[B2C] POST {} req={}".format(url, body))
+        resp_body = self.client.post(url, body)
+        print("[B2C] {} resp={}".format(url, resp_body))
+        resp = json.loads(resp_body)
+        if resp.get("code") != "000000":
+            raise RuntimeError("查询余额失败: " + resp_body)
+        return resp.get("data")
+
+    # ===== 写操作示例骨架（带幂等键）=====
+    def submit_write_operation(self, path, payload):
+        if not path:
+            raise ValueError("path 不能为空")
+        payload = dict(payload or {})
+        payload.setdefault("externalTransId", uuid.uuid4().hex)
+        body = json.dumps(payload, ensure_ascii=False)
+        print("[B2C] POST {} req={}".format(path, body))
+        resp_body = self.client.post(path, body)
+        print("[B2C] {} resp={}".format(path, resp_body))
+        resp = json.loads(resp_body)
+        if resp.get("code") != "000000":
+            raise RuntimeError("请求失败: " + resp_body)
+        return resp.get("data")
+
+
+if __name__ == "__main__":
+    # 本地手动验证：配齐环境变量后运行
+    api = B2cApiIntegration()
+    print(api.query_balance("USD"))

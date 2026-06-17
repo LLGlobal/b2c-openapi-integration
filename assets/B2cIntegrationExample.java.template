@@ -1,0 +1,99 @@
+/**
+ * 连连跨境 B2C OpenAPI 集成示例（模板）
+ *
+ * 演示如何用 B2cApiClient 调用一个接口。生成时：
+ *  1. 用 search_docs.py 查到目标接口的真实 URI、入参、返回字段；
+ *  2. 用请求/响应类替换下方 TODO（不要用 Map<String,Object>）；
+ *  3. 写操作记得带 Idempotency-Key（UUID）。
+ *
+ * 凭证从环境变量读取（见 B2cApiClient.fromEnv）：
+ *   LLP_BASE_URL / LLP_DEVELOPER_ID / LLP_TOKEN / LLP_PRIVATE_KEY / LLP_PUBLIC_KEY
+ *
+ * @env  lang=java, http=urlconn, json=fastjson, java=1.8
+ * @auth mode=user            # user | erp | platform
+ * @apis (在此登记已接入接口，便于增量集成)
+ */
+package {basePackage}.b2c;
+
+import com.alibaba.fastjson.JSON;
+import com.alibaba.fastjson.JSONObject;
+import java.util.UUID;
+
+public class B2cApiIntegration {
+
+    // 认证模式必须与 @auth 一致：user / erp / platform
+    private static final String AUTH_MODE = "user";
+
+    private final B2cApiClient client;
+
+    public B2cApiIntegration() {
+        // 从环境变量构造，避免硬编码凭证
+        this.client = B2cApiClient.fromEnv(AUTH_MODE);
+    }
+
+    public B2cApiIntegration(B2cApiClient client) {
+        this.client = client;
+    }
+
+    // ==================== 示例：查询用户收款账户余额（POST /api/account/balance/query） ====================
+    // 真实 URI / 入参 / 返回以 `python3 scripts/search_docs.py detail "用户收款账户余额查询"` 为准。
+
+    /**
+     * 查询余额。
+     * @param currency 币种（参照 字典/枚举: 币种），如 USD
+     * @return 余额响应（请按检索到的 data 字段定义封装响应类，此处用 JSONObject 仅作示例骨架）
+     */
+    public JSONObject queryBalance(String currency) {
+        if (currency == null || currency.isEmpty()) {
+            throw new IllegalArgumentException("currency 不能为空");
+        }
+        // 1. 组装请求体（建议用请求类，这里示例用 JSONObject）
+        JSONObject req = new JSONObject();
+        req.put("currency", currency);
+        String body = req.toJSONString();
+
+        String url = "/api/account/balance/query";
+        System.out.println("[B2C] POST " + url + " req=" + body);
+
+        // 2. 调用（client 内部完成 加签 -> 请求 -> 响应验签）
+        String respBody = client.post(url, body);
+        System.out.println("[B2C] " + url + " resp=" + respBody);
+
+        // 3. 解析（success/code 判定 + 取 data）
+        JSONObject resp = JSON.parseObject(respBody);
+        if (resp == null || !"000000".equals(resp.getString("code"))) {
+            throw new RuntimeException("查询余额失败: " + respBody);
+        }
+        return resp.getJSONObject("data");
+    }
+
+    // ==================== 示例：写操作带幂等键 ====================
+
+    /**
+     * 写操作示例骨架：真实接口请用 search_docs.py detail 查参数后替换。
+     */
+    public JSONObject submitWriteOperation(String path, JSONObject payload) {
+        if (path == null || path.isEmpty()) {
+            throw new IllegalArgumentException("path 不能为空");
+        }
+        // 写操作建议带业务幂等键（字段名以接口文档为准，如 externalTransId）
+        if (!payload.containsKey("externalTransId")) {
+            payload.put("externalTransId", UUID.randomUUID().toString().replace("-", ""));
+        }
+        String body = payload.toJSONString();
+        System.out.println("[B2C] POST " + path + " req=" + body);
+        String respBody = client.post(path, body);
+        System.out.println("[B2C] " + path + " resp=" + respBody);
+        JSONObject resp = JSON.parseObject(respBody);
+        if (resp == null || !"000000".equals(resp.getString("code"))) {
+            throw new RuntimeException("请求失败: " + respBody);
+        }
+        return resp.getJSONObject("data");
+    }
+
+    // 本地手动验证（非单元测试）：配齐环境变量后运行
+    public static void main(String[] args) {
+        B2cApiIntegration api = new B2cApiIntegration();
+        System.out.println(api.queryBalance("USD"));
+    }
+}

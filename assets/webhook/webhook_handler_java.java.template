@@ -1,0 +1,88 @@
+/**
+ * 连连跨境 B2C OpenAPI Webhook 接收端（模板）
+ *
+ * 方向：连连 -> 商户。商户暴露一个 HTTP 端点接收异步通知。
+ * 验签 payload = REQUEST_EPOCH & REQUEST_BODY（与响应验签一致），用连连公钥 SHA256withRSA。
+ *
+ * 复用 B2cApiClient.verify(signatureHeader, body)，无需重复实现验签逻辑。
+ * 事件类型/字段以 `search_docs.py search "回调"` 或对应 callback spec 为准。
+ *
+ * 本模板提供两种形态：
+ *   A. 有 Spring Web  -> 取消注释 @RestController 段，删掉纯 Java 段
+ *   B. 无 Spring Web  -> 用纯 Java handleWebhook(signature, body)，由你的 HTTP 框架转调
+ */
+package {basePackage}.b2c;
+
+import com.alibaba.fastjson.JSON;
+import com.alibaba.fastjson.JSONObject;
+
+public class B2cWebhookHandler {
+
+    private final B2cApiClient client;
+
+    /** 仅需公钥即可验签；其余凭证可为空。优先用 fromEnv 复用同一套配置。 */
+    public B2cWebhookHandler() {
+        this.client = B2cApiClient.fromEnv("user");
+    }
+
+    public B2cWebhookHandler(B2cApiClient client) {
+        this.client = client;
+    }
+
+    /**
+     * 处理一条 Webhook。
+     * @param signatureHeader 请求头 LLPAY-Signature（格式 t=epoch,v=sign）
+     * @param rawBody         原始请求体（验签必须用未经反序列化的原始字符串）
+     * @return 给连连的响应体；约定返回 HTTP 200 + 简单确认
+     */
+    public String handleWebhook(String signatureHeader, String rawBody) {
+        // 1. 验签（失败直接拒绝，避免处理伪造通知）
+        if (!client.verify(signatureHeader, rawBody)) {
+            throw new SecurityException("Webhook 验签失败");
+        }
+        // 2. 解析事件
+        JSONObject event = JSON.parseObject(rawBody);
+        String eventName = event != null ? event.getString("eventName") : null;
+        if (eventName == null) {
+            eventName = event != null ? event.getString("event_name") : null; // 兼容下划线风格
+        }
+        System.out.println("[B2C-Webhook] event=" + eventName + " body=" + rawBody);
+
+        // 3. 按事件类型分发（事件名以 callback spec 为准）
+        if (eventName == null) {
+            // 无事件名时按业务自定逻辑处理
+        } else {
+            switch (eventName) {
+                case "withdraw.event":          // 提现状态变更
+                    // TODO: 实现提现回调业务逻辑
+                    break;
+                case "bill.event":               // 账单支付状态变更
+                    // TODO: 实现账单回调业务逻辑
+                    break;
+                case "distribute.event":         // 批量付款/分发状态变更
+                    // TODO: 实现分发回调业务逻辑
+                    break;
+                default:
+                    System.out.println("[B2C-Webhook] 未处理的事件类型: " + eventName);
+            }
+        }
+        // 4. 确认接收
+        return "{\"code\":\"000000\"}";
+    }
+
+    /*
+     * ===== 形态 A：有 Spring Web 时改用下面的 Controller =====
+     *
+     * @org.springframework.web.bind.annotation.RestController
+     * public static class B2cWebhookController {
+     *     private final B2cWebhookHandler handler = new B2cWebhookHandler();
+     *
+     *     @org.springframework.web.bind.annotation.PostMapping("/b2c/webhook")
+     *     public String onWebhook(
+     *             @org.springframework.web.bind.annotation.RequestHeader("LLPAY-Signature") String signature,
+     *             @org.springframework.web.bind.annotation.RequestBody String rawBody) {
+     *         return handler.handleWebhook(signature, rawBody);
+     *     }
+     * }
+     */
+}

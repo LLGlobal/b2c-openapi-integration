@@ -1,0 +1,67 @@
+"""
+连连跨境 B2C OpenAPI Webhook 接收端（模板）
+
+方向：连连 -> 商户。商户暴露一个 HTTP 端点接收异步通知。
+验签 payload = REQUEST_EPOCH & REQUEST_BODY（与响应验签一致），用连连公钥 SHA256withRSA。
+
+复用 B2cApiClient.verify(signature_header, body)，不重复实现验签。
+事件类型/字段以 `search_docs.py search "回调"` 或对应 callback spec 为准。
+
+框架无关：核心是 handle_webhook(signature_header, raw_body)。底部给出 Flask 接入示例。
+"""
+import json
+
+from b2c_api_client import B2cApiClient
+
+
+class B2cWebhookHandler:
+    def __init__(self, client=None):
+        # 仅需连连公钥即可验签；优先 from_env 复用同一套配置
+        self.client = client or B2cApiClient.from_env("user")
+
+    def handle_webhook(self, signature_header, raw_body):
+        """处理一条 Webhook。raw_body 必须是原始字符串（验签用）。返回给连连的响应体。"""
+        # 1. 验签（失败拒绝，避免处理伪造通知）
+        if not self.client.verify(signature_header, raw_body):
+            raise PermissionError("Webhook 验签失败")
+
+        # 2. 解析事件
+        event = json.loads(raw_body) if raw_body else {}
+        event_name = event.get("eventName") or event.get("event_name")
+        print("[B2C-Webhook] event={} body={}".format(event_name, raw_body))
+
+        # 3. 按事件类型分发（事件名以 callback spec 为准）
+        dispatch = {
+            "withdraw.event": self._on_withdraw,
+            "bill.event": self._on_bill,
+            "distribute.event": self._on_distribute,
+        }
+        handler = dispatch.get(event_name)
+        if handler:
+            handler(event.get("data") or event)
+        else:
+            print("[B2C-Webhook] 未处理的事件类型: {}".format(event_name))
+
+        # 4. 确认接收
+        return json.dumps({"code": "000000"})
+
+    def _on_withdraw(self, data):
+        pass  # TODO: 实现提现回调业务逻辑
+
+    def _on_bill(self, data):
+        pass  # TODO: 实现账单回调业务逻辑
+
+    def _on_distribute(self, data):
+        pass  # TODO: 实现批量付款/分发回调业务逻辑
+
+
+# ===== Flask 接入示例（有 Flask 时） =====
+# from flask import Flask, request
+# app = Flask(__name__)
+# _handler = B2cWebhookHandler()
+#
+# @app.route("/b2c/webhook", methods=["POST"])
+# def b2c_webhook():
+#     signature = request.headers.get("LLPAY-Signature", "")
+#     raw_body = request.get_data(as_text=True)   # 必须取原始 body 验签
+#     return _handler.handle_webhook(signature, raw_body), 200

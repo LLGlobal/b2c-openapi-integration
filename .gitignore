@@ -1,0 +1,5 @@
+# 运行时生成的索引缓存（首次检索自动重建，无需提交）
+references/specs/.index_cache.pkl
+__pycache__/
+*.pyc
+node_modules/

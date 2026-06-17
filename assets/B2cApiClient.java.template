@@ -1,0 +1,280 @@
+/**
+ * 连连跨境 B2C OpenAPI 调用客户端（模板）
+ *
+ * 封装三种认证模式 + LLPAY-Signature 加签/验签。调用方只关心业务路径与 body。
+ *
+ * 认证模式（authMode）：
+ *   - "user"     : Authorization: Basic Base64(developerId:token)      —— 用户开发者 / 旧版平台
+ *   - "erp"      : Authorization: Bearer {token}                       —— 第三方应用(OAuth2 access_token)
+ *   - "platform" : Authorization: Basic {token}                        —— 新版 LLG Payments（单 master_token）
+ *
+ * HTTP 层可插拔：默认零依赖 HttpURLConnection 实现；如工程有 OkHttp 可替换为 OkHttpExecutor。
+ *
+ * 凭证从环境变量读取，绝不硬编码：
+ *   LLP_BASE_URL（默认沙箱）、LLP_DEVELOPER_ID、LLP_TOKEN、LLP_PRIVATE_KEY(PKCS8 Base64)、LLP_PUBLIC_KEY(X509 Base64)
+ */
+package {basePackage}.b2c;
+
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.io.UnsupportedEncodingException;
+import java.net.HttpURLConnection;
+import java.net.URI;
+import java.net.URISyntaxException;
+import java.net.URL;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
+import java.security.KeyFactory;
+import java.security.PrivateKey;
+import java.security.PublicKey;
+import java.security.Signature;
+import java.security.spec.PKCS8EncodedKeySpec;
+import java.security.spec.X509EncodedKeySpec;
+import java.util.Base64;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+
+public class B2cApiClient {
+
+    /** 沙箱默认地址（不同接口体系 host 不同，以接口文档为准，可整 baseUrl 注入） */
+    public static final String SANDBOX_BASE = "https://gtest-open-api.lianlianpay-inc.com";
+
+    private final String baseUrl;
+    private final String authMode;   // user | erp | platform
+    private final String developerId;
+    private final String token;
+    private final PrivateKey merchantPrivateKey;
+    private final PublicKey llPublicKey;
+    private final HttpExecutor http;
+
+    public B2cApiClient(String baseUrl, String authMode, String developerId, String token,
+                        String merchantPrivateKeyBase64, String llPublicKeyBase64,
+                        HttpExecutor httpExecutor) {
+        this.baseUrl = baseUrl;
+        this.authMode = authMode == null ? "user" : authMode;
+        this.developerId = developerId;
+        this.token = token;
+        this.merchantPrivateKey = loadPrivateKey(merchantPrivateKeyBase64);
+        this.llPublicKey = loadPublicKey(llPublicKeyBase64);
+        this.http = httpExecutor != null ? httpExecutor : new UrlConnectionExecutor();
+    }
+
+    /** 从环境变量构造（推荐） */
+    public static B2cApiClient fromEnv(String authMode) {
+        String base = getenv("LLP_BASE_URL", SANDBOX_BASE);
+        return new B2cApiClient(base, authMode,
+                getenv("LLP_DEVELOPER_ID", ""), getenv("LLP_TOKEN", ""),
+                getenv("LLP_PRIVATE_KEY", ""), getenv("LLP_PUBLIC_KEY", ""), null);
+    }
+
+    private static String getenv(String k, String def) {
+        String v = System.getenv(k);
+        return (v == null || v.isEmpty()) ? def : v;
+    }
+
+    // ==================== 请求方法 ====================
+
+    public String get(String path) { return execute("GET", path, null); }
+    /** queryParams: ["k1=v1","k2=v2"]，值不要预编码 */
+    public String get(String path, List<String> queryParams) {
+        String q = (queryParams == null || queryParams.isEmpty()) ? "" : "?" + String.join("&", queryParams);
+        return execute("GET", path + q, null);
+    }
+    public String post(String path, String body) { return execute("POST", path, body); }
+    public String put(String path, String body) { return execute("PUT", path, body); }
+    public String delete(String path) { return execute("DELETE", path, null); }
+    public String delete(String path, String body) { return execute("DELETE", path, body); }
+
+    // ==================== 核心：加签 -> 请求 -> 验签（不可拆分/简化） ====================
+
+    private String execute(String method, String path, String body) {
+        String url = baseUrl + path;
+        long timestamp = System.currentTimeMillis() / 1000;
+
+        Map<String, String> headers = new LinkedHashMap<>();
+        headers.put("Authorization", buildAuthorization());
+        headers.put("LLPAY-Signature", "t=" + timestamp + ",v=" + sign(buildSignContent(method, url, body, timestamp)));
+        headers.put("Content-Type", "application/json");
+
+        HttpResponse resp = http.execute(method, url, headers, body);
+        if (resp.statusCode < 200 || resp.statusCode >= 300) {
+            throw new RuntimeException("请求失败 httpStatus=" + resp.statusCode + " body=" + resp.body);
+        }
+        // 响应验签（连连公钥）。验签失败抛异常，避免使用被篡改的响应。
+        if (!verify(resp.getHeader("LLPAY-Signature"), resp.body)) {
+            throw new RuntimeException("响应验签失败");
+        }
+        return resp.body;
+    }
+
+    /** 三种认证模式的 Authorization 头 */
+    private String buildAuthorization() {
+        switch (authMode) {
+            case "erp":
+                return "Bearer " + token;
+            case "platform":
+                return "Basic " + token; // 单 master_token 直填
+            case "user":
+            default:
+                String raw = developerId + ":" + token;
+                return "Basic " + Base64.getEncoder().encodeToString(raw.getBytes(StandardCharsets.UTF_8));
+        }
+    }
+
+    // ==================== 加签 ====================
+    // payload = HTTP_METHOD&URI&REQUEST_EPOCH&REQUEST_PAYLOAD[&QUERY_STRING]
+    // 边界：无 body 时 PAYLOAD 为空；有 query 时整体 URL 编码后追加（会出现连续 &&）。
+    private static String buildSignContent(String method, String url, String body, long timestamp) {
+        try {
+            URI uri = new URI(url);
+            StringBuilder sb = new StringBuilder();
+            sb.append(method).append("&").append(uri.getPath()).append("&").append(timestamp).append("&");
+            if (body != null && !body.isEmpty()) {
+                sb.append(body);
+            }
+            String query = uri.getRawQuery(); // 用 raw，避免被二次解码
+            if (query != null && !query.isEmpty()) {
+                sb.append("&").append(URLEncoder.encode(query, "UTF-8"));
+            }
+            return sb.toString();
+        } catch (URISyntaxException | UnsupportedEncodingException e) {
+            throw new RuntimeException("构建签名内容失败", e);
+        }
+    }
+
+    private String sign(String content) {
+        try {
+            Signature sig = Signature.getInstance("SHA256withRSA");
+            sig.initSign(merchantPrivateKey);
+            sig.update(content.getBytes(StandardCharsets.UTF_8));
+            return Base64.getEncoder().encodeToString(sig.sign());
+        } catch (Exception e) {
+            throw new RuntimeException("加签失败", e);
+        }
+    }
+
+    // ==================== 验签（响应 / Webhook 通用） ====================
+    // payload = RESPONSE_EPOCH&RESPONSE_BODY
+    public boolean verify(String signatureHeader, String body) {
+        if (signatureHeader == null || signatureHeader.isEmpty()) return false;
+        String t = null, v = null;
+        for (String part : signatureHeader.split(",")) {
+            String p = part.trim();
+            if (p.startsWith("t=")) t = p.substring(2);
+            else if (p.startsWith("v=")) v = p.substring(2);
+        }
+        if (t == null || v == null) return false;
+        String payload = t + "&" + (body == null ? "" : body);
+        try {
+            Signature sig = Signature.getInstance("SHA256withRSA");
+            sig.initVerify(llPublicKey);
+            sig.update(payload.getBytes(StandardCharsets.UTF_8));
+            return sig.verify(Base64.getDecoder().decode(v));
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    // ==================== 密钥加载 ====================
+
+    private static PrivateKey loadPrivateKey(String b64) {
+        if (b64 == null || b64.isEmpty()) return null;
+        try {
+            byte[] der = Base64.getDecoder().decode(b64.replaceAll("\\s+", ""));
+            return KeyFactory.getInstance("RSA").generatePrivate(new PKCS8EncodedKeySpec(der));
+        } catch (Exception e) {
+            throw new RuntimeException("加载商户私钥失败(需 PKCS8 Base64)", e);
+        }
+    }
+
+    private static PublicKey loadPublicKey(String b64) {
+        if (b64 == null || b64.isEmpty()) return null;
+        try {
+            byte[] der = Base64.getDecoder().decode(b64.replaceAll("\\s+", ""));
+            return KeyFactory.getInstance("RSA").generatePublic(new X509EncodedKeySpec(der));
+        } catch (Exception e) {
+            throw new RuntimeException("加载连连公钥失败(需 X509 Base64)", e);
+        }
+    }
+
+    // ==================== HTTP 抽象层 ====================
+
+    public interface HttpExecutor {
+        HttpResponse execute(String method, String url, Map<String, String> headers, String body);
+    }
+
+    public static class HttpResponse {
+        public final int statusCode;
+        public final String body;
+        public final Map<String, String> headers;
+        public HttpResponse(int statusCode, String body, Map<String, String> headers) {
+            this.statusCode = statusCode; this.body = body; this.headers = headers;
+        }
+        public String getHeader(String name) {
+            if (headers == null) return "";
+            for (Map.Entry<String, String> e : headers.entrySet()) {
+                if (e.getKey() != null && e.getKey().equalsIgnoreCase(name)) return e.getValue();
+            }
+            return "";
+        }
+    }
+
+    /** 默认零依赖实现（HttpURLConnection），无需任何第三方库 */
+    public static class UrlConnectionExecutor implements HttpExecutor {
+        @Override
+        public HttpResponse execute(String method, String url, Map<String, String> headers, String body) {
+            HttpURLConnection conn = null;
+            try {
+                conn = (HttpURLConnection) new URL(url).openConnection();
+                conn.setRequestMethod(method);
+                conn.setConnectTimeout(10000);
+                conn.setReadTimeout(30000);
+                if (headers != null) for (Map.Entry<String, String> e : headers.entrySet()) {
+                    conn.setRequestProperty(e.getKey(), e.getValue());
+                }
+                if (body != null && !body.isEmpty()) {
+                    conn.setDoOutput(true);
+                    try (OutputStream os = conn.getOutputStream()) {
+                        os.write(body.getBytes(StandardCharsets.UTF_8));
+                    }
+                }
+                int code = conn.getResponseCode();
+                String respBody = readStream(code >= 400 ? conn.getErrorStream() : conn.getInputStream());
+                Map<String, String> respHeaders = new LinkedHashMap<>();
+                conn.getHeaderFields().forEach((k, vlist) -> {
+                    if (k != null && vlist != null && !vlist.isEmpty()) respHeaders.put(k, vlist.get(0));
+                });
+                return new HttpResponse(code, respBody, respHeaders);
+            } catch (Exception e) {
+                throw new RuntimeException("HTTP 请求异常: " + e.getMessage(), e);
+            } finally {
+                if (conn != null) conn.disconnect();
+            }
+        }
+
+        private static String readStream(InputStream in) throws Exception {
+            if (in == null) return "";
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            byte[] buf = new byte[4096];
+            int n;
+            while ((n = in.read(buf)) != -1) bos.write(buf, 0, n);
+            return new String(bos.toByteArray(), StandardCharsets.UTF_8);
+        }
+    }
+
+    /*
+     * 如工程已有 OkHttp，可实现 HttpExecutor 替换（注意 3.x/4.x 的 RequestBody.create 参数顺序）：
+     *
+     * public class OkHttpExecutor implements HttpExecutor {
+     *     private static final okhttp3.OkHttpClient CLIENT = new okhttp3.OkHttpClient();
+     *     public HttpResponse execute(String method, String url, Map<String,String> headers, String body) {
+     *         okhttp3.MediaType json = okhttp3.MediaType.parse("application/json; charset=utf-8");
+     *         // OkHttp 4.x: RequestBody.create(body, json) ; OkHttp 3.x: RequestBody.create(json, body)
+     *         ...
+     *     }
+     * }
+     * 使用：new B2cApiClient(baseUrl, "user", devId, token, priKey, pubKey, new OkHttpExecutor());
+     */
+}

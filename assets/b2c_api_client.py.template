@@ -1,0 +1,183 @@
+"""
+连连跨境 B2C OpenAPI 调用客户端（模板）
+
+封装三种认证模式 + LLPAY-Signature 加签/验签。调用方只关心业务路径与 body。
+
+认证模式 (auth_mode):
+  - "user"     : Authorization: Basic Base64(developerId:token)   —— 用户开发者 / 旧版平台
+  - "erp"      : Authorization: Bearer {token}                    —— 第三方应用(OAuth2 access_token)
+  - "platform" : Authorization: Basic {token}                     —— 新版 LLG Payments（单 master_token）
+
+HTTP 层零依赖：默认用标准库 urllib；如工程有 requests，可注入自定义 executor。
+
+签名依赖 RSA(SHA256)。仅需标准库即可走 urllib；RSA 优先用标准库无法实现，
+因此密钥运算用 `cryptography`（推荐）或 `pycryptodome`。下方给出 cryptography 实现，
+若环境不可用，请按注释切换。
+
+凭证从环境变量读取，绝不硬编码：
+  LLP_BASE_URL（默认沙箱）、LLP_DEVELOPER_ID、LLP_TOKEN、LLP_PRIVATE_KEY(PKCS8 PEM/Base64)、LLP_PUBLIC_KEY(X509 PEM/Base64)
+"""
+import base64
+import os
+import time
+import urllib.parse
+import urllib.request
+
+# RSA 签名/验签：使用 cryptography（pip install cryptography）
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import padding
+
+SANDBOX_BASE = "https://gtest-open-api.lianlianpay-inc.com"
+
+
+class B2cApiClient:
+    def __init__(self, base_url, auth_mode, developer_id, token,
+                 merchant_private_key, ll_public_key, http_executor=None):
+        self.base_url = base_url
+        self.auth_mode = auth_mode or "user"
+        self.developer_id = developer_id
+        self.token = token
+        self._priv = self._load_private_key(merchant_private_key)
+        self._pub = self._load_public_key(ll_public_key)
+        self._http = http_executor or self._urllib_execute
+
+    @classmethod
+    def from_env(cls, auth_mode):
+        return cls(
+            os.getenv("LLP_BASE_URL", SANDBOX_BASE), auth_mode,
+            os.getenv("LLP_DEVELOPER_ID", ""), os.getenv("LLP_TOKEN", ""),
+            os.getenv("LLP_PRIVATE_KEY", ""), os.getenv("LLP_PUBLIC_KEY", ""),
+        )
+
+    # ==================== 请求方法 ====================
+
+    def get(self, path, query_params=None):
+        # query_params: ["k1=v1", "k2=v2"]，值不要预编码
+        q = ("?" + "&".join(query_params)) if query_params else ""
+        return self._execute("GET", path + q, None)
+
+    def post(self, path, body):
+        return self._execute("POST", path, body)
+
+    def put(self, path, body):
+        return self._execute("PUT", path, body)
+
+    def delete(self, path, body=None):
+        return self._execute("DELETE", path, body)
+
+    # ==================== 核心：加签 -> 请求 -> 验签（不可拆分/简化） ====================
+
+    def _execute(self, method, path, body):
+        url = self.base_url + path
+        timestamp = int(time.time())
+        headers = {
+            "Authorization": self._build_authorization(),
+            "LLPAY-Signature": "t={},v={}".format(
+                timestamp, self._sign(self._build_sign_content(method, url, body, timestamp))),
+            "Content-Type": "application/json",
+        }
+        status, resp_body, resp_headers = self._http(method, url, headers, body)
+        if not (200 <= status < 300):
+            raise RuntimeError("请求失败 httpStatus={} body={}".format(status, resp_body))
+        if not self.verify(self._header(resp_headers, "LLPAY-Signature"), resp_body):
+            raise RuntimeError("响应验签失败")
+        return resp_body
+
+    def _build_authorization(self):
+        if self.auth_mode == "erp":
+            return "Bearer " + self.token
+        if self.auth_mode == "platform":
+            return "Basic " + self.token  # 单 master_token 直填
+        raw = "{}:{}".format(self.developer_id, self.token)
+        return "Basic " + base64.b64encode(raw.encode("utf-8")).decode("ascii")
+
+    # ==================== 加签 ====================
+    # payload = HTTP_METHOD&URI&REQUEST_EPOCH&REQUEST_PAYLOAD[&QUERY_STRING]
+    @staticmethod
+    def _build_sign_content(method, url, body, timestamp):
+        parsed = urllib.parse.urlsplit(url)
+        sb = "{}&{}&{}&".format(method, parsed.path, timestamp)
+        if body:
+            sb += body
+        if parsed.query:
+            # 整体 URL 编码后追加（会出现连续 &&）。值不要在外部预编码。
+            sb += "&" + urllib.parse.quote(parsed.query, safe="")
+        return sb
+
+    def _sign(self, content):
+        if self._priv is None:
+            raise RuntimeError("缺少商户私钥")
+        sig = self._priv.sign(content.encode("utf-8"), padding.PKCS1v15(), hashes.SHA256())
+        return base64.b64encode(sig).decode("ascii")
+
+    # ==================== 验签（响应 / Webhook 通用） ====================
+    # payload = RESPONSE_EPOCH&RESPONSE_BODY
+    def verify(self, signature_header, body):
+        if not signature_header or self._pub is None:
+            return False
+        t = v = None
+        for part in signature_header.split(","):
+            p = part.strip()
+            if p.startswith("t="):
+                t = p[2:]
+            elif p.startswith("v="):
+                v = p[2:]
+        if t is None or v is None:
+            return False
+        payload = "{}&{}".format(t, body or "")
+        try:
+            self._pub.verify(base64.b64decode(v), payload.encode("utf-8"),
+                             padding.PKCS1v15(), hashes.SHA256())
+            return True
+        except Exception:
+            return False
+
+    # ==================== 密钥加载（支持 PEM 或纯 Base64 DER） ====================
+
+    @staticmethod
+    def _load_private_key(key):
+        if not key:
+            return None
+        data = key.encode("utf-8") if "BEGIN" in key else base64.b64decode(
+            "".join(key.split()))
+        if b"BEGIN" in data:
+            return serialization.load_pem_private_key(data, password=None)
+        return serialization.load_der_private_key(data, password=None)
+
+    @staticmethod
+    def _load_public_key(key):
+        if not key:
+            return None
+        data = key.encode("utf-8") if "BEGIN" in key else base64.b64decode(
+            "".join(key.split()))
+        if b"BEGIN" in data:
+            return serialization.load_pem_public_key(data)
+        return serialization.load_der_public_key(data)
+
+    # ==================== HTTP：默认零依赖 urllib ====================
+
+    @staticmethod
+    def _urllib_execute(method, url, headers, body):
+        data = body.encode("utf-8") if body else None
+        req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                return resp.getcode(), resp.read().decode("utf-8"), dict(resp.headers.items())
+        except urllib.error.HTTPError as e:
+            return e.code, e.read().decode("utf-8"), dict(e.headers.items())
+
+    @staticmethod
+    def _header(headers, name):
+        if not headers:
+            return ""
+        for k, val in headers.items():
+            if k and k.lower() == name.lower():
+                return val
+        return ""
+
+    # 如工程使用 requests，可注入：
+    #   def requests_executor(method, url, headers, body):
+    #       import requests
+    #       r = requests.request(method, url, headers=headers, data=body, timeout=30)
+    #       return r.status_code, r.text, dict(r.headers)
+    #   client = B2cApiClient(base, "user", dev_id, token, pri, pub, requests_executor)

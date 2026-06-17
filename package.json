@@ -1,0 +1,25 @@
+{
+  "name": "b2c-openapi-integration",
+  "version": "1.0.0",
+  "description": "AI-Native skill for LianLian cross-border B2C OpenAPI — describe your goal, get signed, verified Java & Python integration code for 50+ APIs in minutes.",
+  "bin": {
+    "b2c-openapi-integration": "./bin/install.js"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/LLGlobal/b2c-openapi-integration.git"
+  },
+  "homepage": "https://github.com/LLGlobal/b2c-openapi-integration#readme",
+  "keywords": [
+    "lianlian",
+    "b2c",
+    "openapi",
+    "skill",
+    "agent",
+    "payment",
+    "payout",
+    "withdraw",
+    "remittance"
+  ],
+  "license": "MIT"
+}
